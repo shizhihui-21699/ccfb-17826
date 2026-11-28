@@ -1,0 +1,21 @@
+{
+    "name": "opcache-audit/opcache-audit",
+    "description": "Audit PHP-FPM OPcache tenant isolation and plan per-tenant migration.",
+    "type": "project",
+    "license": "MIT",
+    "require": {
+        "php": ">=8.1",
+        "ext-json": "*"
+    },
+    "require-dev": {},
+    "autoload": {
+        "psr-4": {
+            "OpcacheAudit\\": "src/"
+        }
+    },
+    "bin": ["bin/opcache-audit"],
+    "scripts": {
+        "test": "php tests/run-tests.php",
+        "test:e2e": "php tests/run-tests.php --e2e"
+    }
+}

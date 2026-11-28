@@ -1,0 +1,183 @@
+#!/usr/bin/env php
+<?php
+
+declare(strict_types=1);
+
+/**
+ * opcache-audit — audit PHP-FPM OPcache tenant isolation.
+ *
+ * Usage:
+ *   opcache-audit audit  [--json] [--no-runtime] [--fail-on=<severity>] <fpm.conf>...
+ *   opcache-audit plan   [--json] [--out=<dir>] <fpm.conf>...
+ *   opcache-audit help
+ */
+
+final class Autoloader
+{
+    public static function register(string $srcDir): void
+    {
+        spl_autoload_register(static function (string $class) use ($srcDir): void {
+            $prefix = 'OpcacheAudit\\';
+            if (!str_starts_with($class, $prefix)) {
+                return;
+            }
+            $relative = str_replace('\\', '/', substr($class, strlen($prefix)));
+            $file = $srcDir . '/' . $relative . '.php';
+            if (is_file($file)) {
+                require $file;
+            }
+        });
+    }
+}
+
+$baseDir = dirname(__DIR__);
+Autoloader::register($baseDir . '/src');
+
+use OpcacheAudit\Audit\Engine;
+use OpcacheAudit\Audit\Severity;
+use OpcacheAudit\Migrator\MigrationPlanner;
+use OpcacheAudit\Probe\ProbeRunner;
+use OpcacheAudit\Report\ConsoleReport;
+use OpcacheAudit\Report\JsonReport;
+
+/**
+ * @return array{command:string,args:list<string>,options:array<string,mixed>}
+ */
+function parseArgv(array $argv): array
+{
+    $command = $argv[1] ?? 'help';
+    $args = [];
+    $options = [
+        'json' => false,
+        'no-runtime' => false,
+        'fail-on' => 'none',
+        'out' => null,
+        'color' => null,
+    ];
+
+    foreach (array_slice($argv, 2) as $token) {
+        if (str_starts_with($token, '--')) {
+            $token = substr($token, 2);
+            if (str_contains($token, '=')) {
+                [$k, $v] = explode('=', $token, 2);
+                $options[$k] = $v;
+            } else {
+                $options[$token] = true;
+            }
+            continue;
+        }
+        if ($token === '-h') {
+            $options['help'] = true;
+            continue;
+        }
+        $args[] = $token;
+    }
+
+    if (($options['no-color'] ?? false) === true) {
+        $options['color'] = false;
+    }
+
+    return ['command' => $command, 'args' => $args, 'options' => $options];
+}
+
+function usage(): string
+{
+    return <<<TXT
+opcache-audit — audit PHP-FPM OPcache tenant isolation
+
+Commands:
+  audit   <fpm.conf>...   Run the isolation audit.
+  plan    <fpm.conf>...   Produce a per-pool isolation migration plan.
+  help                    Show this message.
+
+Options for audit:
+  --json                  Emit JSON instead of console text.
+  --no-runtime            Skip probing live pools (structural checks only).
+  --fail-on=<severity>    Exit 2 if a finding at or above this severity exists.
+                          One of: critical, high, medium, low, info, none. Default: none.
+  --no-color              Disable ANSI colour.
+
+Options for plan:
+  --json                  Emit the plan as JSON.
+  --out=<dir>             Write generated per-pool config files into <dir>.
+
+Exit codes:
+  0  ok
+  2  findings at or above --fail-on
+  3  usage / configuration error
+TXT;
+}
+
+function fail(int $code, string $message): never
+{
+    fwrite(STDERR, $message . "\n");
+    exit($code);
+}
+
+$parsed = parseArgv($argv);
+$command = $parsed['command'];
+$options = $parsed['options'];
+
+if ($command === 'help' || $command === '--help' || $command === '-h' || ($options['help'] ?? false)) {
+    echo usage(), "\n";
+    exit(0);
+}
+
+$configPaths = $parsed['args'];
+if ($configPaths === []) {
+    fail(3, "No php-fpm configuration files given.\n\n" . usage());
+}
+
+foreach ($configPaths as $path) {
+    if (!is_file($path)) {
+        fail(3, "Not a file: {$path}");
+    }
+}
+
+$useColor = $options['color'] !== false && (getenv('NO_COLOR') === false) && (function_exists('posix_isatty') ? @posix_isatty(STDOUT) : true);
+
+$probeRunner = $options['no-runtime'] ? null : new ProbeRunner($baseDir . '/src/Probe/probe.php');
+$engine = new Engine($probeRunner);
+
+try {
+    $result = $engine->audit($configPaths, !$options['no-runtime']);
+} catch (\Throwable $e) {
+    fail(3, 'Audit failed: ' . $e->getMessage());
+}
+
+if ($command === 'audit') {
+    if ($options['json']) {
+        echo (new JsonReport())->render($result);
+    } else {
+        echo (new ConsoleReport($useColor))->render($result);
+    }
+
+    $threshold = strtolower((string) $options['fail-on']);
+    if ($threshold !== 'none') {
+        $severity = Severity::tryFrom($threshold);
+        if ($severity === null) {
+            fail(3, "Unknown --fail-on severity: {$threshold}");
+        }
+        if ($result->findingsAtLeast($severity) !== []) {
+            exit(2);
+        }
+    }
+    exit(0);
+}
+
+if ($command === 'plan') {
+    $planner = new MigrationPlanner();
+    $plan = $planner->build($result);
+    if ($options['json']) {
+        echo $planner->renderJson($plan);
+    } else {
+        echo $planner->renderConsole($plan, $useColor);
+    }
+    if (is_string($options['out']) && $options['out'] !== '') {
+        $written = $planner->writeFiles($plan, $options['out']);
+        fwrite(STDERR, sprintf("Wrote %d files under %s\n", count($written), $options['out']));
+    }
+    exit(0);
+}
+
+fail(3, "Unknown command: {$command}\n\n" . usage());
